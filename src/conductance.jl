@@ -49,7 +49,7 @@ end
         sigma_H_day = 15.0,
         sigma_P_night = 1.0,
         sigma_H_night = 0.5,
-        sun_dir = (-1.0, 0.0, 0.0),
+        sun_dir = (1.0, 0.0, 0.0),
         exponent = 0.5,
         FT = nothing,
     ) <: AbstractConductanceModel
@@ -90,7 +90,7 @@ function SolarEUVConductance(
     sh_day = _val_or(sigma_H_day, T(15))
     sp_ngt = _val_or(sigma_P_night, one(T))
     sh_ngt = _val_or(sigma_H_night, T(0.5))
-    s_raw = _val_or(sun_dir, (-one(T), zero(T), zero(T)))
+    s_raw = _val_or(sun_dir, (one(T), zero(T), zero(T)))
     exp_v = _val_or(exponent, T(0.5))
 
     (isfinite(sp_day) && sp_day >= 0) ||

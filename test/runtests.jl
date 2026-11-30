@@ -98,6 +98,7 @@ end
         @test_throws ArgumentError UniformConductance(1.0, Inf)
         @test_throws ArgumentError SolarEUVConductance(; sigma_P_night = 0.0)
         @test_throws ArgumentError SolarEUVConductance(; sun_dir = (0.0, 0.0, 0.0))
+        @test SolarEUVConductance().sun_dir == SVector(1.0, 0.0, 0.0)
         @test_throws ArgumentError MoenBrekkeEUVConductance(; f107 = 0.5)
         @test_throws ArgumentError AuroralConductance(UniformConductance(1.0); mode = :invalid)
 
