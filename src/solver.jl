@@ -2098,10 +2098,10 @@ function solve_ionosphere(
     ) where {FT_cfg <: Real}
     Tw = _wind_eltype(neutral_wind)
     T = Tw === Union{} ? _infer_solver_ft(
-        FT_cfg, nothing, jr_in, r_iono, dipole_moment, center, lat_boundary_deg, t,
-    ) : _infer_solver_ft(
-        FT_cfg, nothing, jr_in, r_iono, dipole_moment, center, lat_boundary_deg, t, zero(Tw),
-    )
+            FT_cfg, nothing, jr_in, r_iono, dipole_moment, center, lat_boundary_deg, t,
+        ) : _infer_solver_ft(
+            FT_cfg, nothing, jr_in, r_iono, dipole_moment, center, lat_boundary_deg, t, zero(Tw),
+        )
     sol = IonosphereSolver(
         cfg;
         r_iono = r_iono,

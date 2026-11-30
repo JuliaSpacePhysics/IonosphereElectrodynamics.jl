@@ -1212,8 +1212,10 @@ end
         phi_wind = solve_ionosphere(sol_dyn_w, jr_zero; neutral_wind = nw_arr)
         @test maximum(abs, phi_wind) > 1.0
         dphi_w = ForwardDiff.derivative(a -> sum(abs2, solve_ionosphere(sol_dyn_w, jr_zero; neutral_wind = a .* nw_arr)), 1.0)
-        fd_w = (sum(abs2, solve_ionosphere(sol_dyn_w, jr_zero; neutral_wind = (1.0 + 1.0e-6) .* nw_arr)) -
-            sum(abs2, solve_ionosphere(sol_dyn_w, jr_zero; neutral_wind = (1.0 - 1.0e-6) .* nw_arr))) / 2.0e-6
+        fd_w = (
+            sum(abs2, solve_ionosphere(sol_dyn_w, jr_zero; neutral_wind = (1.0 + 1.0e-6) .* nw_arr)) -
+                sum(abs2, solve_ionosphere(sol_dyn_w, jr_zero; neutral_wind = (1.0 - 1.0e-6) .* nw_arr))
+        ) / 2.0e-6
         @test isapprox(dphi_w, fd_w; rtol = 1.0e-6)
 
         # 5. Conjugate closed-field-line hemisphere coupling (asymmetric conductance & FAC -> Phi_N == Phi_S on closed rows)
