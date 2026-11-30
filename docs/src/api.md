@@ -14,7 +14,11 @@ UniformConductance
 SolarEUVConductance
 MoenBrekkeEUVConductance
 AuroralConductance
+RobinsonConductance
+HardyConductance
+OvationConductance
 CustomConductance
+knight_precipitation
 evaluate_conductance
 electron_mobility_tensor
 ```
@@ -31,6 +35,20 @@ dipole_conductance_tensor
 dipole_fac_sample_point
 ```
 
+## Magnetic Field Models & Field-Line Mapping
+
+```@docs
+AbstractIonosphereFieldModel
+DipoleFieldModel
+MultipoleFieldModel
+IGRFFieldModel
+eval_B0
+trace_field_line_to_radius
+map_to_ionosphere
+map_with_jacobian
+map_fac_sample_point
+```
+
 ## Solver, Configuration & Diagnostics
 
 ```@docs
@@ -41,6 +59,10 @@ solve_ionosphere
 reset_ionosphere!
 cross_polar_cap_potential
 write_ionosphere_diagnostics
+compute_horizontal_current
+compute_joule_heating
+integrated_joule_heating
+compute_ionosphere_ground_dB
 ```
 
 ## 3D Field & Convection Evaluation
