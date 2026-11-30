@@ -18,8 +18,9 @@ function _snapshot_forward(
         solver::IonosphereSolver{FT},
         jr_in::AbstractMatrix{<:Real},
         t::FT,
+        neutral_wind = nothing,
     ) where {FT <: AbstractFloat}
-    phi_out = _solve_ionosphere_stateless(solver, jr_in, t)
+    phi_out = _solve_ionosphere_stateless(solver, jr_in, t; neutral_wind = neutral_wind)
     if _is_static_conductance(solver.config.conductance)
         return (phi_out, solver.op_N, solver.op_S, nothing, nothing, nothing)
     end
@@ -37,10 +38,11 @@ function ChainRulesCore.rrule(
         solver::IonosphereSolver{FT},
         jr_in::AbstractMatrix{<:Real};
         t::Real = zero(FT),
+        neutral_wind = nothing,
     ) where {FT <: AbstractFloat}
     t_ft = FT(t)
     phi_out, op_N_snap, op_S_snap, x_N_snap, x_S_snap, jr_s_snap =
-        _snapshot_forward(solver, jr_in, t_ft)
+        _snapshot_forward(solver, jr_in, t_ft, neutral_wind)
     proj_jr = ProjectTo(jr_in)
 
     function solve_ionosphere_pullback(dphi_raw)
@@ -67,10 +69,11 @@ function ChainRulesCore.frule(
         solver::IonosphereSolver{FT},
         jr_in::AbstractMatrix{<:Real};
         t::Real = zero(FT),
+        neutral_wind = nothing,
     ) where {FT <: AbstractFloat}
     t_ft = FT(t)
     phi_out, op_N_snap, op_S_snap, x_N_snap, x_S_snap, jr_s_snap =
-        _snapshot_forward(solver, jr_in, t_ft)
+        _snapshot_forward(solver, jr_in, t_ft, neutral_wind)
     djr = unthunk(djr_raw)
     if djr isa AbstractZero
         return phi_out, ZeroTangent()

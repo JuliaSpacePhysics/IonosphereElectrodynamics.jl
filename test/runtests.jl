@@ -1116,4 +1116,149 @@ end
         @test bar32 isa Matrix{Float32}
         @test isapprox(dot(bar32, jr32_ad), g32_fwd; rtol = 1.0f-4)
     end
+
+    @testset "M2C: Twilight EUV, Robinson/Hardy/OVATION Conductances, Multipole, Dynamo, Conjugate & Diagnostics" begin
+        # 1. Twilight EUV smooth terminator transition & ForwardDiff across cos(chi) == 0
+        tw_sol = SolarEUVConductance(; sigma_P_day = 10.0, sigma_H_day = 15.0, sigma_P_night = 1.0, twilight_deg = 15.0)
+        @test tw_sol.sun_dir == SVector(1.0, 0.0, 0.0)
+        tw_mb = MoenBrekkeEUVConductance(; f107 = 150.0, twilight_deg = 15.0)
+        @test tw_mb.sun_dir == SVector(1.0, 0.0, 0.0)
+        f_tw_s(c) = evaluate_conductance(tw_sol, 0.5 * pi, 0.0, SVector(c, sqrt(1.0 - c^2), 0.0), 0.0)[1]
+        f_tw_m(c) = evaluate_conductance(tw_mb, 0.5 * pi, 0.0, SVector(c, sqrt(1.0 - c^2), 0.0), 0.0)[1]
+        @test isapprox(ForwardDiff.derivative(f_tw_s, 0.0), (f_tw_s(1.0e-6) - f_tw_s(-1.0e-6)) / 2.0e-6; rtol = 1.0e-6)
+        @test isapprox(ForwardDiff.derivative(f_tw_m, 0.0), (f_tw_m(1.0e-6) - f_tw_m(-1.0e-6)) / 2.0e-6; rtol = 1.0e-6)
+        @test f_tw_s(0.0) > 1.0
+
+        # 2. Knight precipitation, RobinsonConductance (ForwardDiff + ChainRulesCore), Hardy, OVATION, Custom(uses_jr=true)
+        e0_k, fe_k = knight_precipitation(2.0e-6; E0_bg = 0.5, dE_scale = 4.0, fac_scale = 1.0e-6)
+        @test e0_k > 0.5 && fe_k > 0.0
+        @test knight_precipitation(-1.0e-6)[2] == 0.0
+
+        rob = RobinsonConductance(MoenBrekkeEUVConductance(; twilight_deg = 10.0))
+        sp_r, sh_r = evaluate_conductance(rob, 0.4, 0.5, SVector(-1.0, 0.0, 0.0), 0.0; jr_outward = 1.5e-6)
+        sp_rn, _ = evaluate_conductance(rob, 0.4, 0.5, SVector(-1.0, 0.0, 0.0), 0.0; jr_outward = -1.5e-6)
+        @test sp_r > sp_rn && sh_r > 0.0
+
+        hardy_lo = HardyConductance(UniformConductance(1.0, 0.5); kp = 1.0)
+        hardy_hi = HardyConductance(UniformConductance(1.0, 0.5); kp = 6.0)
+        sp_hl = evaluate_conductance(hardy_lo, deg2rad(25.0), pi, SVector(-1.0, 0.0, 0.0), 0.0)[1]
+        sp_hh = evaluate_conductance(hardy_hi, deg2rad(28.0), pi, SVector(-1.0, 0.0, 0.0), 0.0)[1]
+        @test sp_hh > sp_hl > 1.0
+
+        ov_lo = OvationConductance(UniformConductance(1.0, 0.5); coupling = 1000.0)
+        ov_hi = OvationConductance(UniformConductance(1.0, 0.5); coupling = 15000.0)
+        @test evaluate_conductance(ov_hi, deg2rad(23.0), pi, SVector(-1.0, 0.0, 0.0), 0.0)[1] >
+            evaluate_conductance(ov_lo, deg2rad(20.0), pi, SVector(-1.0, 0.0, 0.0), 0.0)[1]
+
+        cust_jr = CustomConductance((th, ph, t, jr) -> (3.0 + max(0.0, jr * 1.0e6), 1.5 + 0.5 * cos(ph)); uses_jr = true)
+        @test evaluate_conductance(cust_jr, 0.5, 0.0, SVector(1.0, 0.0, 0.0), 0.0; jr_outward = 2.0e-6)[1] ≈ 5.0
+
+        # AD check on RobinsonConductance PDE solve (ForwardDiff + ChainRulesCore rrule/frule)
+        cfg_rob = IonosphereConfig(; n_theta_hem = 9, n_phi = 16, conductance = rob, n_smooth_fac = 1, tol = 1.0e-12)
+        sol_rob = IonosphereSolver(cfg_rob; r_iono = 1.017, dipole_moment = (0.0, 0.0, -5.0))
+        jr_rob = [1.5e-6 * sin(sol_rob.theta[i])^2 * sin(sol_rob.phi[j]) for i in 1:sol_rob.n_theta, j in 1:sol_rob.n_phi]
+        w_rob = [cos(0.3 * i + 0.5 * j) for i in 1:sol_rob.n_theta, j in 1:sol_rob.n_phi]
+        g_rob_fwd = ForwardDiff.gradient(
+            p -> dot(w_rob, solve_ionosphere(sol_rob, p[1] .* jr_rob .+ p[2] .* abs.(jr_rob))),
+            [1.0, 0.3],
+        )
+        g_rob_fd = _fd_grad(
+            p -> dot(w_rob, solve_ionosphere(sol_rob, p[1] .* jr_rob .+ p[2] .* abs.(jr_rob))),
+            [1.0, 0.3],
+        )
+        @test isapprox(g_rob_fwd, g_rob_fd; rtol = 1.0e-6)
+        jr_r0 = 1.0 .* jr_rob .+ 0.3 .* abs.(jr_rob)
+        _, pb_rob = rrule(solve_ionosphere, sol_rob, jr_r0)
+        _, _, bar_rob = pb_rob(w_rob)
+        @test isapprox(dot(bar_rob, jr_rob), g_rob_fwd[1]; rtol = 1.0e-6)
+        @test isapprox(dot(bar_rob, abs.(jr_rob)), g_rob_fwd[2]; rtol = 1.0e-6)
+
+        # 3. DipoleFieldModel & MultipoleFieldModel / IGRFFieldModel parity & quadrupole tracing
+        frame_mp = build_dipole_frame((0.2, -0.3, -3.0); center = (0.1, 0.05, -0.05), r_iono = 1.02)
+        dm_model = DipoleFieldModel(frame_mp)
+        mp_dip = MultipoleFieldModel((0.2, -0.3, -3.0); r_ref = 1.0, r_iono = 1.02, center = (0.1, 0.05, -0.05))
+        for xq in (SVector(1.5, 0.7, 2.2), SVector(0.1, 0.05, 2.5), SVector(-1.2, 0.9, -1.8))
+            @test isapprox(eval_B0(dm_model, xq), eval_B0(mp_dip, xq); rtol = 1.0e-12)
+        end
+        # Higher-order lmax = 2 IGRF-like multipole with non-zero quadrupole + RK4 mapping & E ⋅ B0 == 0
+        g_q = [0.0, 0.0, 0.25, -0.1, 0.05] # g10, g11, g20, g21, g22
+        g_q[1] = -3.0; g_q[2] = 0.2
+        h_q = [0.0, -0.15, 0.0, 0.08, -0.04]
+        mp_quad = IGRFFieldModel(; r_ref = 1.0, r_iono = 1.02, lmax = 2, g = g_q, h = h_q)
+        x_q3 = SVector(1.3, 0.6, 2.0)
+        hit, x_foot, arc = trace_field_line_to_radius(mp_quad, x_q3, 1.02)
+        @test hit && arc > 0.0 && isapprox(norm(x_foot), 1.02; rtol = 1.0e-12)
+
+        cfg_q = IonosphereConfig(; n_theta_hem = 17, n_phi = 32, conductance = UniformConductance(5.0, 2.0))
+        sol_q = IonosphereSolver(cfg_q; r_iono = 1.02, dipole_moment = (0.2, -0.15, -3.0))
+        jr_q = [1.0e-4 * sin(sol_q.theta[i]) * sin(sol_q.phi[j]) for i in 1:sol_q.n_theta, j in 1:sol_q.n_phi]
+        @test solve_ionosphere!(sol_q, jr_q)
+        e_mp = eval_ionosphere_E(ionosphere_field_view(sol_q), x_q3; field_model = mp_quad)
+        b_mp = eval_B0(mp_quad, x_q3)
+        @test norm(e_mp) > 0.0
+        @test abs(dot(e_mp, b_mp)) / (norm(e_mp) * norm(b_mp)) < 1.0e-13
+        u_mp = eval_ionosphere_u_exb(ionosphere_field_view(sol_q), x_q3, b_mp; field_model = mp_quad)
+        @test abs(dot(u_mp, b_mp)) / (norm(u_mp) * norm(b_mp)) < 1.0e-13
+
+        # 4. Neutral-wind dynamo (non-zero Φ from zero Jr + ForwardDiff)
+        cfg_dyn_w = IonosphereConfig(; n_theta_hem = 17, n_phi = 32, conductance = UniformConductance(5.0, 2.0), tol = 1.0e-11)
+        sol_dyn_w = IonosphereSolver(cfg_dyn_w; r_iono = 1.0, dipole_moment = (0.0, 0.0, -3.0))
+        jr_zero = zeros(sol_dyn_w.n_theta, sol_dyn_w.n_phi)
+        nw_arr = zeros(2, sol_dyn_w.n_theta, sol_dyn_w.n_phi)
+        for j in 1:sol_dyn_w.n_phi, i in 1:sol_dyn_w.n_theta
+            nw_arr[1, i, j] = 50.0 * sin(sol_dyn_w.theta[i]) * cos(sol_dyn_w.phi[j])
+            nw_arr[2, i, j] = -30.0 * sin(2 * sol_dyn_w.theta[i]) * sin(sol_dyn_w.phi[j])
+        end
+        phi_wind = solve_ionosphere(sol_dyn_w, jr_zero; neutral_wind = nw_arr)
+        @test maximum(abs, phi_wind) > 1.0
+        dphi_w = ForwardDiff.derivative(a -> sum(abs2, solve_ionosphere(sol_dyn_w, jr_zero; neutral_wind = a .* nw_arr)), 1.0)
+        fd_w = (sum(abs2, solve_ionosphere(sol_dyn_w, jr_zero; neutral_wind = (1.0 + 1.0e-6) .* nw_arr)) -
+            sum(abs2, solve_ionosphere(sol_dyn_w, jr_zero; neutral_wind = (1.0 - 1.0e-6) .* nw_arr))) / 2.0e-6
+        @test isapprox(dphi_w, fd_w; rtol = 1.0e-6)
+
+        # 5. Conjugate closed-field-line hemisphere coupling (asymmetric conductance & FAC -> Phi_N == Phi_S on closed rows)
+        cfg_cc = IonosphereConfig(
+            ;
+            n_theta_hem = 17, n_phi = 32,
+            lat_boundary_deg = 20.0,
+            low_lat_bc = :dirichlet,
+            conductance = SolarEUVConductance(; sigma_P_day = 8.0, sigma_H_day = 10.0, sigma_P_night = 2.0, sun_dir = (0.7, 0.0, 0.7)),
+            conjugate_coupling = true,
+            ocb_lat_deg = 70.0,
+            neutralize_fac = false,
+            tol = 1.0e-11,
+        )
+        sol_cc = IonosphereSolver(cfg_cc; r_iono = 1.0, dipole_moment = (0.0, 0.0, -5.0))
+        jr_cc = zeros(sol_cc.n_theta, sol_cc.n_phi)
+        # Inject ONLY in North closed zone! Should transmit to South closed zone identically
+        for j in 1:sol_cc.n_phi, i in (sol_cc.i_min_N):(sol_cc.i_max_N)
+            lat = 90.0 - rad2deg(sol_cc.theta[i])
+            if lat < 70.0
+                jr_cc[i, j] = 1.0e-4 * sin(sol_cc.theta[i])^2 * sin(sol_cc.phi[j])
+            end
+        end
+        @test solve_ionosphere!(sol_cc, jr_cc)
+        max_asym_closed = 0.0
+        for i in (sol_cc.i_min_N):(sol_cc.i_max_N)
+            lat = 90.0 - rad2deg(sol_cc.theta[i])
+            iS = sol_cc.n_theta + 1 - i
+            if lat < 70.0
+                for j in 1:sol_cc.n_phi
+                    max_asym_closed = max(max_asym_closed, abs(sol_cc.phi_pot[i, j] - sol_cc.phi_pot[iS, j]))
+                end
+            end
+        end
+        @test max_asym_closed < 1.0e-12
+        @test maximum(abs, @view sol_cc.phi_pot[(sol_cc.i_min_S):(sol_cc.i_max_S), :]) > 1.0e-7
+
+        # 6. Horizontal sheet current, Joule heating (Q_J >= 0), and Biot-Savart ground ΔB
+        j_th, j_ph = compute_horizontal_current(sol_cc)
+        @test maximum(abs, j_th) > 0.0 && maximum(abs, j_ph) > 0.0
+        q_j = compute_joule_heating(sol_cc)
+        @test all(>=(0.0), q_j)
+        jh_tot = integrated_joule_heating(sol_cc)
+        @test jh_tot.north > 0.0 && jh_tot.south > 0.0 && jh_tot.total ≈ jh_tot.north + jh_tot.south
+        db_g = compute_ionosphere_ground_dB(sol_cc, SVector(0.5, 0.3, 0.7))
+        @test all(isfinite, db_g) && norm(db_g) > 0.0
+    end
 end

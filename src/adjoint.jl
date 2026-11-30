@@ -223,6 +223,10 @@ end
 # Conductance-sensitivity trait: whether evaluate_conductance depends on jr_outward
 @inline _conductance_depends_on_jr(::AbstractConductanceModel) = false
 @inline _conductance_depends_on_jr(::AuroralConductance) = true
+@inline _conductance_depends_on_jr(::RobinsonConductance) = true
+@inline _conductance_depends_on_jr(m::Union{HardyConductance, OvationConductance}) =
+    _conductance_depends_on_jr(m.base)
+@inline _conductance_depends_on_jr(m::CustomConductance) = m.uses_jr
 
 @inline @muladd function _conductance_jr_deriv(
         m::AbstractConductanceModel,
@@ -234,6 +238,91 @@ end
     ) where {FT <: Real}
     sp, sh = evaluate_conductance(m, theta, phi, r_hat, t; jr_outward = jr_outward)
     return (FT(sp), FT(sh), zero(FT), zero(FT))
+end
+
+@inline @muladd function _conductance_jr_deriv(
+        m::CustomConductance,
+        theta::FT,
+        phi::FT,
+        r_hat::SVector{3, FT},
+        t::FT,
+        jr_outward::FT,
+    ) where {FT <: Real}
+    sp, sh = evaluate_conductance(m, theta, phi, r_hat, t; jr_outward = jr_outward)
+    m.uses_jr || return (FT(sp), FT(sh), zero(FT), zero(FT))
+    eps_j = max(FT(1.0e-8), FT(1.0e-6) * abs(jr_outward))
+    inv_2eps = inv(FT(2) * eps_j)
+    sp_p, sh_p = evaluate_conductance(m, theta, phi, r_hat, t; jr_outward = jr_outward + eps_j)
+    sp_m, sh_m = evaluate_conductance(m, theta, phi, r_hat, t; jr_outward = jr_outward - eps_j)
+    return (FT(sp), FT(sh), (FT(sp_p) - FT(sp_m)) * inv_2eps, (FT(sh_p) - FT(sh_m)) * inv_2eps)
+end
+
+@inline @muladd function _conductance_jr_deriv(
+        m::Union{HardyConductance, OvationConductance},
+        theta::FT,
+        phi::FT,
+        r_hat::SVector{3, FT},
+        t::FT,
+        jr_outward::FT,
+    ) where {FT <: Real}
+    sp_b, sh_b, dsp_b, dsh_b = _conductance_jr_deriv(
+        m.base, theta, phi, r_hat, t, jr_outward,
+    )
+    sp_aur, sh_aur = _oval_gauss(
+        m.theta_oval, m.inv_sigma2, m.phi_sun, m.sigma_P_peak, m.sigma_H_peak,
+        theta, phi, FT,
+    )
+    sp = sqrt(sp_b * sp_b + sp_aur * sp_aur)
+    sh2 = sh_b * sh_b + sh_aur * sh_aur
+    sh = sh2 > zero(FT) ? sqrt(sh2) : sh_b
+    dsp = sp > zero(FT) ? (sp_b * dsp_b / sp) : zero(FT)
+    dsh = sh > zero(FT) ? (sh_b * dsh_b / sh) : zero(FT)
+    return (sp, sh, dsp, dsh)
+end
+
+@inline @muladd function _conductance_jr_deriv(
+        m::RobinsonConductance,
+        theta::FT,
+        phi::FT,
+        r_hat::SVector{3, FT},
+        t::FT,
+        jr_outward::FT,
+    ) where {FT <: Real}
+    sp_b, sh_b, dsp_b, dsh_b = _conductance_jr_deriv(
+        m.base, theta, phi, r_hat, t, jr_outward,
+    )
+    flx_s = FT(m.flux_scale)
+    if jr_outward <= zero(FT) || flx_s <= zero(FT)
+        return (sp_b, sh_b, dsp_b, dsh_b)
+    end
+    inv_fs = FT(m.inv_fac_scale)
+    u = jr_outward * inv_fs
+    denom = one(FT) + FT(0.1) * u
+    de_s = FT(m.dE_scale)
+    e0 = FT(m.E0_bg) + de_s * (u / denom)
+    de0_du = de_s / (denom * denom)
+    fe = flx_s * u * e0
+    dfe_du = flx_s * (e0 + u * de0_du)
+    sfe = sqrt(fe)
+    dsfe_du = dfe_du / (FT(2) * sfe)
+
+    e2p16 = FT(16) + e0 * e0
+    f_e0 = (FT(40) * e0) / e2p16
+    df_e0_de0 = FT(40) * (FT(16) - e0 * e0) / (e2p16 * e2p16)
+    sp_rob = f_e0 * sfe
+    dsp_rob = (df_e0_de0 * de0_du * sfe + f_e0 * dsfe_du) * inv_fs
+
+    r_hp = FT(0.45) * e0^FT(0.85)
+    dr_hp_de0 = FT(0.45) * FT(0.85) * e0^(-FT(0.15))
+    sh_rob = r_hp * sp_rob
+    dsh_rob = (dr_hp_de0 * de0_du * inv_fs) * sp_rob + r_hp * dsp_rob
+
+    sp = sqrt(sp_b * sp_b + sp_rob * sp_rob)
+    sh2 = sh_b * sh_b + sh_rob * sh_rob
+    sh = sh2 > zero(FT) ? sqrt(sh2) : sh_b
+    dsp = (sp_b * dsp_b + sp_rob * dsp_rob) / sp
+    dsh = sh > zero(FT) ? ((sh_b * dsh_b + sh_rob * dsh_rob) / sh) : zero(FT)
+    return (sp, sh, dsp, dsh)
 end
 
 @inline @muladd function _conductance_jr_deriv(

@@ -112,6 +112,39 @@ function ionosphere_field_view(
     )
 end
 
+@inline @muladd function _interp_dphi(
+        v::IonosphereFieldView, theta::T, phi::T,
+    ) where {T <: Real}
+    t_norm = theta * T(v.inv_dtheta) + one(T)
+    p_norm = phi * T(v.inv_dphi)
+    i0 = clamp(_floor_int(t_norm), 1, v.n_theta - 1)
+    i1 = i0 + 1
+    wt = clamp(t_norm - T(i0), zero(T), one(T))
+
+    j0_raw = _floor_int(p_norm)
+    j0 = mod(j0_raw, v.n_phi) + 1
+    j1 = j0 == v.n_phi ? 1 : j0 + 1
+    wp = p_norm - T(j0_raw)
+
+    @inbounds begin
+        dt00 = T(v.dphi_dtheta[i0, j0])
+        dt01 = T(v.dphi_dtheta[i0, j1])
+        dt10 = T(v.dphi_dtheta[i1, j0])
+        dt11 = T(v.dphi_dtheta[i1, j1])
+        dp00 = T(v.dphi_dphi[i0, j0])
+        dp01 = T(v.dphi_dphi[i0, j1])
+        dp10 = T(v.dphi_dphi[i1, j0])
+        dp11 = T(v.dphi_dphi[i1, j1])
+    end
+    dt0 = dt00 + wp * (dt01 - dt00)
+    dt1 = dt10 + wp * (dt11 - dt10)
+    dPdT = dt0 + wt * (dt1 - dt0)
+    dp0 = dp00 + wp * (dp01 - dp00)
+    dp1 = dp10 + wp * (dp11 - dp10)
+    dPdP = dp0 + wt * (dp1 - dp0)
+    return (dPdT, dPdP)
+end
+
 @inline @muladd function _eval_convection_E_smg(
         v::IonosphereFieldView{FTv}, x_smg::SVector{3, FTx},
     ) where {FTv <: Real, FTx <: Real}
@@ -141,38 +174,45 @@ end
     mag_lat = abs(T(0.5) * _pi(T) - theta)
     mag_lat <= T(v.lat_boundary_rad) && return zero(SVector{3, T})
 
-    t_norm = theta * T(v.inv_dtheta) + one(T)
-    p_norm = phi * T(v.inv_dphi)
-    i0 = clamp(_floor_int(t_norm), 1, v.n_theta - 1)
-    i1 = i0 + 1
-    wt = clamp(t_norm - T(i0), zero(T), one(T))
-
-    j0_raw = _floor_int(p_norm)
-    j0 = mod(j0_raw, v.n_phi) + 1
-    j1 = j0 == v.n_phi ? 1 : j0 + 1
-    wp = p_norm - T(j0_raw)
-
-    @inbounds begin
-        dt00 = T(v.dphi_dtheta[i0, j0])
-        dt01 = T(v.dphi_dtheta[i0, j1])
-        dt10 = T(v.dphi_dtheta[i1, j0])
-        dt11 = T(v.dphi_dtheta[i1, j1])
-        dp00 = T(v.dphi_dphi[i0, j0])
-        dp01 = T(v.dphi_dphi[i0, j1])
-        dp10 = T(v.dphi_dphi[i1, j0])
-        dp11 = T(v.dphi_dphi[i1, j1])
-    end
-    dt0 = dt00 + wp * (dt01 - dt00)
-    dt1 = dt10 + wp * (dt11 - dt10)
-    dPdT = dt0 + wt * (dt1 - dt0)
-    dp0 = dp00 + wp * (dp01 - dp00)
-    dp1 = dp10 + wp * (dp11 - dp10)
-    dPdP = dp0 + wt * (dp1 - dp0)
-
+    dPdT, dPdP = _interp_dphi(v, theta, phi)
     return SVector{3, T}(
         -(dPdT * jac_smg[1, 1] + dPdP * jac_smg[2, 1]),
         -(dPdT * jac_smg[1, 2] + dPdP * jac_smg[2, 2]),
         -(dPdT * jac_smg[1, 3] + dPdP * jac_smg[2, 3]),
+    )
+end
+
+@inline @muladd function _eval_convection_E_sim(
+        v::IonosphereFieldView{FTv}, xs::SVector{3, FTx}, ::Nothing,
+    ) where {FTv <: Real, FTx <: Real}
+    dr = xs - v.frame.center
+    x_smg = v.frame.rot * dr
+    e_smg = _eval_convection_E_smg(v, x_smg)
+    return transpose(v.frame.rot) * e_smg
+end
+
+@inline @muladd function _eval_convection_E_sim(
+        v::IonosphereFieldView{FTv}, xs::SVector{3, FTx}, fm::DipoleFieldModel,
+    ) where {FTv <: Real, FTx <: Real}
+    dr = xs - fm.frame.center
+    x_smg = fm.frame.rot * dr
+    e_smg = _eval_convection_E_smg(v, x_smg)
+    return transpose(fm.frame.rot) * e_smg
+end
+
+@inline @muladd function _eval_convection_E_sim(
+        v::IonosphereFieldView{FTv}, xs::SVector{3, FTx}, fm::AbstractIonosphereFieldModel,
+    ) where {FTv <: Real, FTx <: Real}
+    T = float(promote_type(FTv, FTx))
+    ih, _, theta, phi, jac_sim = map_with_jacobian(fm, xs)
+    ih == 0 && return zero(SVector{3, T})
+    mag_lat = abs(T(0.5) * _pi(T) - theta)
+    mag_lat <= T(v.lat_boundary_rad) && return zero(SVector{3, T})
+    dPdT, dPdP = _interp_dphi(v, T(theta), T(phi))
+    return SVector{3, T}(
+        -(dPdT * jac_sim[1, 1] + dPdP * jac_sim[2, 1]),
+        -(dPdT * jac_sim[1, 2] + dPdP * jac_sim[2, 2]),
+        -(dPdT * jac_sim[1, 3] + dPdP * jac_sim[2, 3]),
     )
 end
 
@@ -181,25 +221,22 @@ end
         view::IonosphereFieldView,
         x_sim;
         B0 = nothing,
+        field_model = nothing,
     ) -> SVector{3}
 
 Evaluate the mapped 3D electric field ``\\mathbf{E} = -\\nabla\\Phi + \\mathbf{E}_{\\text{corot}}``
 at simulation position `x_sim` (`SVector{3}`, `AbstractVector`, or `NTuple{3}`), satisfying
-``\\mathbf{E}\\cdot\\mathbf{B}_0 \\equiv 0`` via the exact dipole Jacobian (with smooth
-``m=1`` polar-axis regularity at ``\\rho = 0``). When `B0` is supplied and
-`view.omega_corot` is non-zero, adds the exact 3D planetary corotation electric field
-``-(\\boldsymbol{\\Omega}_{\\text{corot}} \\times \\Delta\\mathbf{r}) \\times \\mathbf{B}_0``.
+``\\mathbf{E}\\cdot\\mathbf{B}_0 \\equiv 0`` along either the analytic dipole or an optional
+[`AbstractIonosphereFieldModel`](@ref) `field_model`.
 """
 @inline @muladd function eval_ionosphere_E(
         v::IonosphereFieldView{FTv},
         x_sim::_Vec3Input;
         B0::Union{Nothing, _Vec3Input} = nothing,
+        field_model::Union{Nothing, AbstractIonosphereFieldModel} = nothing,
     ) where {FTv <: Real}
     xs = _as_svec3(x_sim)
-    dr = xs - v.frame.center
-    x_smg = v.frame.rot * dr
-    e_smg = _eval_convection_E_smg(v, x_smg)
-    e_sim = transpose(v.frame.rot) * e_smg
+    e_sim = _eval_convection_E_sim(v, xs, field_model)
     if B0 === nothing
         return e_sim
     end
@@ -207,6 +244,7 @@ at simulation position `x_sim` (`SVector{3}`, `AbstractVector`, or `NTuple{3}`),
     T = float(promote_type(eltype(e_sim), eltype(b0)))
     e_out = SVector{3, T}(e_sim)
     if !iszero(v.omega_corot)
+        dr = xs - v.frame.center
         u_cor = cross(SVector{3, T}(v.omega_corot), SVector{3, T}(dr))
         e_out -= cross(u_cor, SVector{3, T}(b0))
     end
@@ -216,7 +254,8 @@ end
 @inline eval_ionosphere_E(
     solver::IonosphereSolver, x_sim::_Vec3Input;
     B0::Union{Nothing, _Vec3Input} = nothing,
-) = eval_ionosphere_E(ionosphere_field_view(solver), x_sim; B0 = B0)
+    field_model::Union{Nothing, AbstractIonosphereFieldModel} = nothing,
+) = eval_ionosphere_E(ionosphere_field_view(solver), x_sim; B0 = B0, field_model = field_model)
 
 """
     eval_ionosphere_u_exb(
@@ -224,17 +263,20 @@ end
         x_sim,
         B0;
         u_max = Inf,
+        field_model = nothing,
     ) -> SVector{3}
 
 Evaluate the mapped magnetospheric convection velocity
 ``\\mathbf{u} = (\\mathbf{E}_{\\text{conv}} \\times \\mathbf{B}_0) / |\\mathbf{B}_0|^2 + \\boldsymbol{\\Omega}_{\\text{corot}} \\times \\Delta\\mathbf{r}``
-at simulation position `x_sim`, optionally capped at `|u| <= u_max`.
+at simulation position `x_sim`, optionally capped at `|u| <= u_max` and mapped along an
+optional [`AbstractIonosphereFieldModel`](@ref) `field_model`.
 """
 @inline @muladd function eval_ionosphere_u_exb(
         v::IonosphereFieldView{FTv},
         x_sim::_Vec3Input,
         B0::_Vec3Input;
         u_max::Real = _inf(FTv),
+        field_model::Union{Nothing, AbstractIonosphereFieldModel} = nothing,
     ) where {FTv <: Real}
     xs = _as_svec3(x_sim)
     b0_raw = _as_svec3(B0)
@@ -244,10 +286,7 @@ at simulation position `x_sim`, optionally capped at `|u| <= u_max`.
         xs[2] - v.frame.center[2],
         xs[3] - v.frame.center[3],
     )
-    rot = SMatrix{3, 3, T, 9}(v.frame.rot)
-    x_smg = rot * dr
-    e_smg = _eval_convection_E_smg(v, x_smg)
-    e_conv = transpose(rot) * SVector{3, T}(e_smg)
+    e_conv = SVector{3, T}(_eval_convection_E_sim(v, xs, field_model))
     b0 = SVector{3, T}(b0_raw)
     b2 = b0[1] * b0[1] + b0[2] * b0[2] + b0[3] * b0[3]
     u_conv = b2 > _tiny(T) ? (cross(e_conv, b0) / b2) : zero(SVector{3, T})
@@ -263,4 +302,7 @@ end
 @inline eval_ionosphere_u_exb(
     solver::IonosphereSolver, x_sim::_Vec3Input, B0::_Vec3Input;
     u_max::Real = solver.config.u_max,
-) = eval_ionosphere_u_exb(ionosphere_field_view(solver), x_sim, B0; u_max = u_max)
+    field_model::Union{Nothing, AbstractIonosphereFieldModel} = nothing,
+) = eval_ionosphere_u_exb(
+    ionosphere_field_view(solver), x_sim, B0; u_max = u_max, field_model = field_model,
+)

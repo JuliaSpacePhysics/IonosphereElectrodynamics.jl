@@ -72,6 +72,8 @@ struct IonosphereConfig{FT <: Real, C <: AbstractConductanceModel}
     n_ib::FT
     T_ib::FT
     update_per_stage::Bool
+    conjugate_coupling::Bool
+    ocb_lat_deg::FT
 end
 
 function _coerce_vec3(v, name::AbstractString, ::Type{FT}) where {FT}
@@ -110,13 +112,15 @@ function IonosphereConfig(
         n_ib::Union{_Default, Real} = _DEFAULT,
         T_ib::Union{_Default, Real} = _DEFAULT,
         update_per_stage::Bool = false,
+        conjugate_coupling::Bool = false,
+        ocb_lat_deg::Union{_Default, Real} = _DEFAULT,
         FT::Union{Nothing, Type{<:Real}} = nothing,
     )
     cond_eltype = conductance isa _Default ? Union{} : _conductance_eltype(conductance)
     T = _infer_ft(
         FT, r_iono, r_fac, r_ib, r_core, center, dipole_moment, lat_boundary_deg,
         cond_eltype, sigma_0_ratio, sigma_parallel, sigma_P_floor, relax_alpha,
-        omega_corot, u_max, tol, n_ib, T_ib,
+        omega_corot, u_max, tol, n_ib, T_ib, ocb_lat_deg,
     )
     sT = _scalar_float_type(T)
 
@@ -202,12 +206,16 @@ function IonosphereConfig(
     (isfinite(nib) && nib > zero(T)) || throw(ArgumentError("n_ib must be finite and > 0, got $nib"))
     tib = T(_val_or(T_ib, T(sT(0.2))))
     (isfinite(tib) && tib > zero(T)) || throw(ArgumentError("T_ib must be finite and > 0, got $tib"))
+    ocb = T(_val_or(ocb_lat_deg, T(75)))
+    (isfinite(ocb) && zero(T) <= ocb <= T(90)) ||
+        throw(ArgumentError("ocb_lat_deg must satisfy 0 <= ocb_lat_deg <= 90, got $ocb"))
 
     return IonosphereConfig{T, typeof(cond)}(
         r_io, r_fa, r_ib_f, r_co, c_vec, m_vec, nth, np, lat_deg, low_lat_bc,
         cond, use_dip_angle, s0_rat, sp_par, sp_flr,
         neutralize_fac, nsm, ra, om_vec, ce, um, tl, mi,
         damp_radial_B1, particle_bc, nib, tib, update_per_stage,
+        conjugate_coupling, ocb,
     )
 end
 
@@ -1004,6 +1012,8 @@ function IonosphereSolver(
             n_ib = cfg.n_ib,
             T_ib = cfg.T_ib,
             update_per_stage = cfg.update_per_stage,
+            conjugate_coupling = cfg.conjugate_coupling,
+            ocb_lat_deg = cfg.ocb_lat_deg,
             FT = T,
         )
     end
@@ -1438,23 +1448,496 @@ function _compute_gradients_outofplace(
     return (dth, dph, pg_N, pg_S)
 end
 
+# ------------------------------------------------------------------------------
+# Neutral-Wind Dynamo & Conjugate Closed-Field-Line Coupling Helpers
+# ------------------------------------------------------------------------------
+
+@inline _wind_eltype(::Nothing) = Union{}
+@inline _wind_eltype(w::AbstractArray) = eltype(w)
+@inline _wind_eltype(w::Tuple{AbstractMatrix, AbstractMatrix}) = promote_type(eltype(w[1]), eltype(w[2]))
+@inline _wind_eltype(::Any) = Float64
+
+@inline function _eval_wind_at(w::AbstractArray{T, 3}, ::Real, ::Real, i::Int, j::Int, ::Real) where {T}
+    @inbounds return (w[1, i, j], w[2, i, j])
+end
+
+@inline function _eval_wind_at(w::Tuple{AbstractMatrix, AbstractMatrix}, ::Real, ::Real, i::Int, j::Int, ::Real)
+    u_th, u_ph = w
+    @inbounds return (u_th[i, j], u_ph[i, j])
+end
+
+@inline function _eval_wind_at(w::F, theta::Real, phi::Real, ::Int, ::Int, t::Real) where {F}
+    uv = w(theta, phi, t)
+    return (uv[1], uv[2])
+end
+
+@muladd function _compute_dynamo_E_arrays(
+        solver::IonosphereSolver{FT},
+        neutral_wind,
+        t::Real,
+    ) where {FT <: Real}
+    nt, np = solver.n_theta, solver.n_phi
+    Tw = _wind_eltype(neutral_wind)
+    T = Tw === Union{} ? FT : float(promote_type(FT, Tw, typeof(t)))
+    e_th = zeros(T, nt, np)
+    e_ph = zeros(T, nt, np)
+    neutral_wind === nothing && return (e_th, e_ph)
+
+    r_i = T(solver.frame.r_iono)
+    inv_r3 = inv(r_i * r_i * r_i)
+    b_prefac = T(2) * T(solver.frame.dipole_sign) * T(solver.frame.M0) * inv_r3
+    theta = solver.theta
+    phi = solver.phi
+    cos_th = solver.cos_theta
+    @inbounds for j in 1:np
+        ph = phi[j]
+        for i in 1:nt
+            br = b_prefac * T(cos_th[i])
+            uth, uph = _eval_wind_at(neutral_wind, theta[i], ph, i, j, t)
+            e_th[i, j] = T(uph) * br
+            e_ph[i, j] = -T(uth) * br
+        end
+    end
+    return (e_th, e_ph)
+end
+
+@muladd function _eval_jr_with_dynamo(
+        solver::IonosphereSolver{FT},
+        jr_in::AbstractMatrix{<:Real},
+        neutral_wind,
+        t::Real,
+    ) where {FT <: Real}
+    nt, np = solver.n_theta, solver.n_phi
+    e_th, e_ph = _compute_dynamo_E_arrays(solver, neutral_wind, t)
+    T = float(promote_type(FT, eltype(jr_in), eltype(e_th)))
+    jd_th = Matrix{T}(undef, nt, np)
+    jd_ph = Matrix{T}(undef, nt, np)
+    sigma_tt = solver.sigma_tt
+    sigma_tp = solver.sigma_tp
+    sigma_pp = solver.sigma_pp
+    @inbounds for j in 1:np, i in 1:nt
+        et = T(e_th[i, j])
+        ep = T(e_ph[i, j])
+        jd_th[i, j] = T(sigma_tt[i, j]) * et + T(sigma_tp[i, j]) * ep
+        jd_ph[i, j] = -T(sigma_tp[i, j]) * et + T(sigma_pp[i, j]) * ep
+    end
+
+    jr_eff = Matrix{T}(undef, nt, np)
+    inv_2dth = T(0.5) * T(solver.inv_dtheta)
+    inv_2dph = T(0.5) * T(solver.inv_dphi)
+    inv_r = inv(T(solver.frame.r_iono))
+    sin_th = solver.sin_theta
+    sT = _scalar_float_type(T)
+    eps_sn = T(max(floatmin(sT), sT(1.0e-12)))
+
+    @inbounds for j in 1:np
+        jm = j == 1 ? np : j - 1
+        jp = j == np ? 1 : j + 1
+        jr_eff[1, j] = T(jr_in[1, j])
+        jr_eff[nt, j] = T(jr_in[nt, j])
+        for i in 2:(nt - 1)
+            sn = T(sin_th[i])
+            if sn > eps_sn
+                d_th = (T(sin_th[i + 1]) * jd_th[i + 1, j] - T(sin_th[i - 1]) * jd_th[i - 1, j]) * inv_2dth
+                d_ph = (jd_ph[i, jp] - jd_ph[i, jm]) * inv_2dph
+                div_jd = (d_th + d_ph) * (inv_r / sn)
+                jr_eff[i, j] = T(jr_in[i, j]) + div_jd
+            else
+                jr_eff[i, j] = T(jr_in[i, j])
+            end
+        end
+    end
+    return jr_eff
+end
+
+@inline function _conj_add_entry!(
+        cols::Matrix{Int}, vals::Matrix{T}, count::Vector{Int},
+        row::Int, col::Int, val::T,
+    ) where {T <: Real}
+    iszero(val) && return nothing
+    n = count[row]
+    @inbounds for m in 1:n
+        if cols[m, row] == col
+            vals[m, row] += val
+            return nothing
+        end
+    end
+    n += 1
+    @inbounds begin
+        count[row] = n
+        cols[n, row] = col
+        vals[n, row] = val
+    end
+    return nothing
+end
+
+@muladd function _conj_matvec!(
+        y::Vector{T},
+        x::Vector{T},
+        cols::Matrix{Int},
+        vals::Matrix{T},
+        counts::Vector{Int},
+        pole_u_N::Vector{Int},
+        pole_u_S::Vector{Int},
+        pole_c_N::Vector{T},
+        pole_c_S::Vector{T},
+        pole_row_N::Vector{Int},
+        pole_row_S::Vector{Int},
+        n_ph::Int,
+    ) where {T <: Real}
+    n_tot = length(y)
+    @inbounds for r in 1:n_tot
+        acc = zero(T)
+        nc = counts[r]
+        for m in 1:nc
+            acc += vals[m, r] * x[cols[m, r]]
+        end
+        y[r] = acc
+    end
+    avg_N = zero(T)
+    avg_S = zero(T)
+    @inbounds for j in 1:n_ph
+        avg_N += x[pole_u_N[j]]
+        avg_S += x[pole_u_S[j]]
+    end
+    avg_N /= T(n_ph)
+    avg_S /= T(n_ph)
+    @inbounds for j in 1:n_ph
+        y[pole_row_N[j]] += pole_c_N[j] * avg_N
+        y[pole_row_S[j]] += pole_c_S[j] * avg_S
+    end
+    return nothing
+end
+
+@muladd function _solve_conjugate_coupled!(
+        phi_out::Matrix{T},
+        solver::IonosphereSolver{FT},
+        jr_mat::AbstractMatrix{<:Real},
+        static_cached::Bool,
+    ) where {T <: Real, FT <: Real}
+    nt, np = solver.n_theta, solver.n_phi
+    i_min_N, i_max_N = solver.i_min_N, solver.i_max_N
+    i_min_S, i_max_S = solver.i_min_S, solver.i_max_S
+    if !static_cached
+        _assemble_hemisphere_op!(solver, true)
+        _assemble_hemisphere_op!(solver, false)
+    end
+    opN, opS = solver.op_N, solver.op_S
+    r_iono2 = T(solver.frame.r_iono * solver.frame.r_iono)
+    sin_th = solver.sin_theta
+    sin_th2 = solver.sin_theta2
+    cos_th = solver.cos_theta
+    cos_ocb = sin(deg2rad(T(solver.config.ocb_lat_deg)))
+    is_neumann = opN.is_neumann
+
+    u_idx = zeros(Int, nt, np)
+    n_tot = 0
+    @inbounds for i in i_min_N:i_max_N
+        is_closed = abs(T(cos_th[i])) < cos_ocb
+        iS = nt + 1 - i
+        for j in 1:np
+            n_tot += 1
+            u_idx[i, j] = n_tot
+            if is_closed && i_min_S <= iS <= i_max_S
+                u_idx[iS, j] = n_tot
+            end
+        end
+    end
+    @inbounds for i in i_min_S:i_max_S
+        for j in 1:np
+            if u_idx[i, j] == 0
+                n_tot += 1
+                u_idx[i, j] = n_tot
+            end
+        end
+    end
+
+    max_nnz = 7
+    cols = zeros(Int, max_nnz, n_tot)
+    vals = zeros(T, max_nnz, n_tot)
+    counts = ones(Int, n_tot)
+    @inbounds for r in 1:n_tot
+        cols[1, r] = r
+    end
+    rhs = zeros(T, n_tot)
+    x = zeros(T, n_tot)
+
+    # Neutralize net hemisphere FAC if configured or in Neumann mode
+    jr_shift_N = zero(T)
+    jr_shift_S = zero(T)
+    if solver.config.neutralize_fac || is_neumann
+        numN = zero(T); denN = zero(T)
+        numS = zero(T); denS = zero(T)
+        @inbounds for j in 1:np
+            for i in i_min_N:i_max_N
+                w = T(sin_th[i])
+                numN += T(jr_mat[i, j]) * w
+                denN += w
+            end
+            for i in i_min_S:i_max_S
+                w = T(sin_th[i])
+                numS += T(jr_mat[i, j]) * w
+                denS += w
+            end
+        end
+        denN > zero(T) && (jr_shift_N = numN / denN)
+        denS > zero(T) && (jr_shift_S = numS / denS)
+    end
+
+    pole_u_N = Vector{Int}(undef, np)
+    pole_u_S = Vector{Int}(undef, np)
+    pole_c_N = zeros(T, np)
+    pole_c_S = zeros(T, np)
+    pole_row_N = Vector{Int}(undef, np)
+    pole_row_S = Vector{Int}(undef, np)
+
+    wf_N = opN.wf_idx
+    n_th_N = opN.n_th
+    @inbounds for j in 1:np
+        jm = j == 1 ? np : j - 1
+        jp = j == np ? 1 : j + 1
+        for i_loc in 1:n_th_N
+            i = i_min_N + i_loc - 1
+            k = wf_N[i_loc, j]
+            row = u_idx[i, j]
+            cA, cB, cC, cD, cE = T(opN.cA[k]), T(opN.cB[k]), T(opN.cC[k]), T(opN.cD[k]), T(opN.cE[k])
+            if i_loc == 1
+                pole_u_N[j] = row
+                pole_row_N[j] = row
+                pole_c_N[j] = cB
+            else
+                _conj_add_entry!(cols, vals, counts, row, u_idx[i - 1, j], cB)
+            end
+            if i_loc < n_th_N
+                _conj_add_entry!(cols, vals, counts, row, u_idx[i + 1, j], cC)
+            elseif is_neumann
+                cA += cC
+            end
+            _conj_add_entry!(cols, vals, counts, row, row, cA)
+            _conj_add_entry!(cols, vals, counts, row, u_idx[i, jm], cD)
+            _conj_add_entry!(cols, vals, counts, row, u_idx[i, jp], cE)
+            rhs[row] += (T(jr_mat[i, j]) - jr_shift_N) * r_iono2 * T(sin_th2[i])
+        end
+    end
+
+    wf_S = opS.wf_idx
+    n_th_S = opS.n_th
+    @inbounds for j in 1:np
+        jm = j == 1 ? np : j - 1
+        jp = j == np ? 1 : j + 1
+        for i_loc in 1:n_th_S
+            i = i_min_S + i_loc - 1
+            k = wf_S[i_loc, j]
+            row = u_idx[i, j]
+            cA, cB, cC, cD, cE = T(opS.cA[k]), T(opS.cB[k]), T(opS.cC[k]), T(opS.cD[k]), T(opS.cE[k])
+            if i_loc == n_th_S
+                pole_u_S[j] = row
+                pole_row_S[j] = row
+                pole_c_S[j] = cC
+            else
+                _conj_add_entry!(cols, vals, counts, row, u_idx[i + 1, j], cC)
+            end
+            if i_loc > 1
+                _conj_add_entry!(cols, vals, counts, row, u_idx[i - 1, j], cB)
+            elseif is_neumann
+                cA += cB
+            end
+            _conj_add_entry!(cols, vals, counts, row, row, cA)
+            _conj_add_entry!(cols, vals, counts, row, u_idx[i, jm], cD)
+            _conj_add_entry!(cols, vals, counts, row, u_idx[i, jp], cE)
+            rhs[row] += (T(jr_mat[i, j]) - jr_shift_S) * r_iono2 * T(sin_th2[i])
+        end
+    end
+
+    if is_neumann && n_tot > 0
+        row_pin = @inbounds u_idx[i_max_N, 1]
+        @inbounds begin
+            counts[row_pin] = 1
+            cols[1, row_pin] = row_pin
+            vals[1, row_pin] = one(T)
+            rhs[row_pin] = zero(T)
+        end
+        @inbounds for j in 1:np
+            pole_row_N[j] == row_pin && (pole_c_N[j] = zero(T))
+            pole_row_S[j] == row_pin && (pole_c_S[j] = zero(T))
+        end
+    end
+
+    diag_inv = Vector{T}(undef, n_tot)
+    eps_piv = _tiny(T)
+    @inbounds for r in 1:n_tot
+        d = vals[1, r]
+        d = abs(d) < eps_piv ? (d >= zero(T) ? eps_piv : -eps_piv) : d
+        diag_inv[r] = inv(d)
+    end
+
+    # Jacobi-preconditioned BiCGSTAB (AD-safe generic T)
+    tol = T(solver.config.tol)
+    max_iter = solver.config.max_iter
+    b_norm2 = _vec_dot(rhs, rhs)
+    ok = true
+    iters = 0
+    rel_res = zero(T)
+    if b_norm2 > zero(T)
+        b_norm = sqrt(b_norm2)
+        if b_norm > _tiny(T)
+            r = copy(rhs)
+            r_hat = copy(r)
+            p = zeros(T, n_tot)
+            v = zeros(T, n_tot)
+            s = zeros(T, n_tot)
+            t = zeros(T, n_tot)
+            y = zeros(T, n_tot)
+            z = zeros(T, n_tot)
+            r_norm = b_norm
+            rel_res = one(T)
+            rho_old = one(T)
+            alpha = one(T)
+            omega = one(T)
+            r_hat_norm = r_norm
+            fresh = true
+            tiny_b = max(T(_floatmin(T)), _tiny(T) * b_norm2)
+            eps_rho = _eps_rho(T)
+            eps_omega = _eps_omega(T)
+
+            for it in 1:max_iter
+                iters = it
+                rho_new = _vec_dot(r_hat, r)
+                if abs(rho_new) <= eps_rho * r_hat_norm * r_norm
+                    copyto!(r_hat, r)
+                    r_hat_norm = r_norm
+                    rho_new = r_norm * r_norm
+                    rho_new <= tiny_b && break
+                    fresh = true
+                end
+                if fresh
+                    copyto!(p, r)
+                    fresh = false
+                else
+                    beta = (rho_new / rho_old) * (alpha / omega)
+                    @inbounds for k in 1:n_tot
+                        p[k] = r[k] + beta * (p[k] - omega * v[k])
+                    end
+                end
+                @inbounds for k in 1:n_tot
+                    y[k] = diag_inv[k] * p[k]
+                end
+                _conj_matvec!(v, y, cols, vals, counts, pole_u_N, pole_u_S, pole_c_N, pole_c_S, pole_row_N, pole_row_S, np)
+                r_hat_v = _vec_dot(r_hat, v)
+                if abs(r_hat_v) <= max(T(_floatmin(T)), _tiny(T) * (r_hat_norm * r_norm))
+                    copyto!(r_hat, r)
+                    r_hat_norm = r_norm
+                    fresh = true
+                    continue
+                end
+                alpha = rho_new / r_hat_v
+                s_norm2 = zero(T)
+                @inbounds for k in 1:n_tot
+                    sk = r[k] - alpha * v[k]
+                    s[k] = sk
+                    s_norm2 += sk * sk
+                end
+                s_norm = s_norm2 > zero(T) ? sqrt(s_norm2) : zero(T)
+                if s_norm / b_norm <= tol
+                    @inbounds for k in 1:n_tot
+                        x[k] += alpha * y[k]
+                    end
+                    rel_res = s_norm / b_norm
+                    break
+                end
+                @inbounds for k in 1:n_tot
+                    z[k] = diag_inv[k] * s[k]
+                end
+                _conj_matvec!(t, z, cols, vals, counts, pole_u_N, pole_u_S, pole_c_N, pole_c_S, pole_row_N, pole_row_S, np)
+                tt, ts = _vec_dot_pair(t, s)
+                if tt <= tiny_b
+                    @inbounds for k in 1:n_tot
+                        x[k] += alpha * y[k]
+                    end
+                    rel_res = s_norm / b_norm
+                    ok = rel_res <= tol
+                    break
+                end
+                omega = ts / tt
+                r_norm2 = zero(T)
+                @inbounds for k in 1:n_tot
+                    x[k] += alpha * y[k] + omega * z[k]
+                    rk = s[k] - omega * t[k]
+                    r[k] = rk
+                    r_norm2 += rk * rk
+                end
+                r_norm = r_norm2 > zero(T) ? sqrt(r_norm2) : zero(T)
+                rel_res = r_norm / b_norm
+                rho_old = rho_new
+                if rel_res <= tol
+                    ok = true
+                    break
+                end
+                if abs(omega) <= eps_omega
+                    copyto!(r_hat, r)
+                    r_hat_norm = r_norm
+                    fresh = true
+                    omega = one(T)
+                end
+            end
+            ok = rel_res <= tol
+        end
+    end
+
+    fill!(phi_out, zero(T))
+    @inbounds for j in 1:np
+        for i in i_min_N:i_max_N
+            phi_out[i, j] = x[u_idx[i, j]]
+        end
+        for i in i_min_S:i_max_S
+            phi_out[i, j] = x[u_idx[i, j]]
+        end
+    end
+    pole_N = zero(T); pole_S = zero(T)
+    @inbounds for j in 1:np
+        pole_N += phi_out[2, j]
+        pole_S += phi_out[nt - 1, j]
+    end
+    pole_N /= T(np); pole_S /= T(np)
+    @inbounds for j in 1:np
+        phi_out[1, j] = pole_N
+        phi_out[nt, j] = pole_S
+    end
+
+    phiN_min = @inbounds phi_out[1, 1]; phiN_max = phiN_min
+    phiS_min = @inbounds phi_out[nt, 1]; phiS_max = phiS_min
+    @inbounds for j in 1:np
+        for i in i_min_N:i_max_N
+            v = phi_out[i, j]
+            phiN_min = min(phiN_min, v); phiN_max = max(phiN_max, v)
+        end
+        for i in i_min_S:i_max_S
+            v = phi_out[i, j]
+            phiS_min = min(phiS_min, v); phiS_max = max(phiS_max, v)
+        end
+    end
+    return (ok, phiN_max - phiN_min, phiS_max - phiS_min, iters, rel_res)
+end
+
 """
     solve_ionosphere!(
         solver::IonosphereSolver,
         jr_outward::AbstractMatrix{<:Real} = solver.jr_outward;
         t::Real = 0.0,
+        neutral_wind = nothing,
     ) -> Bool
 
 Solve the 2D spherical ionospheric potential equation
-``\\nabla_h \\cdot (\\boldsymbol{\\Sigma} \\cdot \\nabla_h \\Phi) = J_r^{\\text{outward}}``
-on both hemispheres in `0 B` steady-state heap allocations (for `Float64`/`Float32`).
-Returns `true` if both hemispheric ILU(0)-BiCGSTAB solves converged within
-`solver.config.tol`.
+``\\nabla_h \\cdot (\\boldsymbol{\\Sigma} \\cdot \\nabla_h \\Phi) = J_r^{\\text{outward}} + \\nabla_h \\cdot (\\boldsymbol{\\Sigma} \\cdot (\\mathbf{u}_n \\times \\mathbf{B}_0))``
+on both hemispheres in `0 B` steady-state heap allocations when `neutral_wind === nothing`
+and `conjugate_coupling == false`. Returns `true` if both hemispheric solves converged
+within `solver.config.tol`.
 """
 @muladd function solve_ionosphere!(
         solver::IonosphereSolver{FT},
         jr_in::AbstractMatrix{<:Real} = solver.jr_outward;
         t::Real = zero(FT),
+        neutral_wind = nothing,
     ) where {FT <: Real}
     if jr_in !== solver.jr_outward
         size(jr_in) == size(solver.jr_outward) ||
@@ -1468,8 +1951,28 @@ Returns `true` if both hemispheric ILU(0)-BiCGSTAB solves converged within
         _compute_conductances_and_tensor!(solver, FT(t))
     end
 
-    ok_N = _solve_hemisphere!(solver, true, static_cached)
-    ok_S = _solve_hemisphere!(solver, false, static_cached)
+    if neutral_wind !== nothing
+        jr_eff = _eval_jr_with_dynamo(solver, solver.jr_outward, neutral_wind, t)
+        copyto!(solver.jr_outward, jr_eff)
+    end
+
+    ok = if solver.config.conjugate_coupling
+        ok_c, cpN, cpS, its, res = _solve_conjugate_coupled!(
+            solver.phi_solved, solver, solver.jr_outward, static_cached,
+        )
+        solver.cpcp_north = cpN
+        solver.cpcp_south = cpS
+        solver.last_iters_north = its
+        solver.last_iters_south = its
+        solver.last_resid_north = res
+        solver.last_resid_south = res
+        ok_c
+    else
+        ok_N = _solve_hemisphere!(solver, true, static_cached)
+        ok_S = _solve_hemisphere!(solver, false, static_cached)
+        ok_N && ok_S
+    end
+
     if _is_static_conductance(solver.config.conductance) && !solver.op_assembled
         solver.op_assembled = true
     end
@@ -1487,13 +1990,14 @@ Returns `true` if both hemispheric ILU(0)-BiCGSTAB solves converged within
     end
     solver.has_prev_solution = true
     _compute_gradients!(solver)
-    return ok_N && ok_S
+    return ok
 end
 
 function _solve_ionosphere_stateless(
         solver::IonosphereSolver{FT},
         jr_in::AbstractMatrix{<:Real},
-        t::FT,
+        t::FT;
+        neutral_wind = nothing,
     ) where {FT <: Real}
     size(jr_in) == (solver.n_theta, solver.n_phi) ||
         throw(DimensionMismatch("jr_outward size $(size(jr_in)) != expected $((solver.n_theta, solver.n_phi))"))
@@ -1505,22 +2009,31 @@ function _solve_ionosphere_stateless(
         _compute_conductances_and_tensor!(solver, t)
     end
 
+    if neutral_wind !== nothing
+        jr_eff = _eval_jr_with_dynamo(solver, solver.jr_outward, neutral_wind, t)
+        copyto!(solver.jr_outward, jr_eff)
+    end
+
     phi_out = zeros(FT, solver.n_theta, solver.n_phi)
-    rebuild_ilu = !(static_cached && FT <: AbstractFloat)
-    for is_north in (true, false)
-        op = is_north ? solver.op_N : solver.op_S
-        ws = is_north ? solver.ws_N : solver.ws_S
-        i_min = is_north ? solver.i_min_N : solver.i_min_S
-        if !static_cached
-            _assemble_hemisphere_op!(solver, is_north)
+    if solver.config.conjugate_coupling
+        _solve_conjugate_coupled!(phi_out, solver, solver.jr_outward, static_cached)
+    else
+        rebuild_ilu = !(static_cached && FT <: AbstractFloat)
+        for is_north in (true, false)
+            op = is_north ? solver.op_N : solver.op_S
+            ws = is_north ? solver.ws_N : solver.ws_S
+            i_min = is_north ? solver.i_min_N : solver.i_min_S
+            if !static_cached
+                _assemble_hemisphere_op!(solver, is_north)
+            end
+            _assemble_hemisphere_rhs!(ws.rhs, ws.x, solver, solver.jr_outward, is_north, false)
+            _solve_hemisphere_linear!(
+                op, ws, solver.config.tol, solver.config.max_iter; rebuild_ilu = rebuild_ilu,
+            )
+            _unpack_hemisphere_phi!(
+                phi_out, ws.x, op, i_min, is_north, solver.n_theta_hem, solver.n_theta,
+            )
         end
-        _assemble_hemisphere_rhs!(ws.rhs, ws.x, solver, solver.jr_outward, is_north, false)
-        _solve_hemisphere_linear!(
-            op, ws, solver.config.tol, solver.config.max_iter; rebuild_ilu = rebuild_ilu,
-        )
-        _unpack_hemisphere_phi!(
-            phi_out, ws.x, op, i_min, is_north, solver.n_theta_hem, solver.n_theta,
-        )
     end
     if _is_static_conductance(solver.config.conductance) && !solver.op_assembled
         solver.op_assembled = true
@@ -1533,6 +2046,7 @@ end
         solver::IonosphereSolver,
         jr_outward::AbstractMatrix{<:Real};
         t::Real = 0.0,
+        neutral_wind = nothing,
     ) -> Matrix
     solve_ionosphere(
         cfg::IonosphereConfig,
@@ -1542,22 +2056,24 @@ end
         center = nothing,
         lat_boundary_deg = nothing,
         t::Real = 0.0,
+        neutral_wind = nothing,
     ) -> Matrix
 
 Stateless, functional 2D spherical potential solve returning a fresh potential matrix
-`phi_pot` of size `(n_theta, n_phi)`. Unlike [`solve_ionosphere!`](@ref), this always
-solves cold-started without blending `relax_alpha` or modifying `solver.phi_pot`, making
-it directly differentiable in forward-mode (`ForwardDiff.jl`) and reverse-mode
-(`ChainRulesCore.jl` / `Zygote.jl` / `Mooncake.jl`) via implicit differentiation.
+`phi_pot` of size `(n_theta, n_phi)`. Directly differentiable in forward-mode (`ForwardDiff.jl`)
+and reverse-mode (`ChainRulesCore.jl`).
 """
 function solve_ionosphere(
         solver::IonosphereSolver{FT},
         jr_in::AbstractMatrix{<:Real};
         t::Real = zero(FT),
+        neutral_wind = nothing,
     ) where {FT <: Real}
-    T = _infer_solver_ft(FT, nothing, jr_in, t)
+    Tw = _wind_eltype(neutral_wind)
+    T = Tw === Union{} ? _infer_solver_ft(FT, nothing, jr_in, t) :
+        _infer_solver_ft(FT, nothing, jr_in, t, zero(Tw))
     if T === FT
-        return _solve_ionosphere_stateless(solver, jr_in, FT(t))
+        return _solve_ionosphere_stateless(solver, jr_in, FT(t); neutral_wind = neutral_wind)
     end
     sol_T = IonosphereSolver(
         solver.config;
@@ -1567,7 +2083,7 @@ function solve_ionosphere(
         lat_boundary_deg = rad2deg(solver.lat_boundary_rad),
         FT = T,
     )
-    return _solve_ionosphere_stateless(sol_T, jr_in, T(t))
+    return _solve_ionosphere_stateless(sol_T, jr_in, T(t); neutral_wind = neutral_wind)
 end
 
 function solve_ionosphere(
@@ -1578,9 +2094,13 @@ function solve_ionosphere(
         center::Union{Nothing, _Vec3Input} = nothing,
         lat_boundary_deg::Union{Nothing, Real} = nothing,
         t::Union{_Default, Real} = _DEFAULT,
+        neutral_wind = nothing,
     ) where {FT_cfg <: Real}
-    T = _infer_solver_ft(
+    Tw = _wind_eltype(neutral_wind)
+    T = Tw === Union{} ? _infer_solver_ft(
         FT_cfg, nothing, jr_in, r_iono, dipole_moment, center, lat_boundary_deg, t,
+    ) : _infer_solver_ft(
+        FT_cfg, nothing, jr_in, r_iono, dipole_moment, center, lat_boundary_deg, t, zero(Tw),
     )
     sol = IonosphereSolver(
         cfg;
@@ -1590,7 +2110,7 @@ function solve_ionosphere(
         lat_boundary_deg = lat_boundary_deg,
         FT = T,
     )
-    return _solve_ionosphere_stateless(sol, jr_in, T(_val_or(t, zero(T))))
+    return _solve_ionosphere_stateless(sol, jr_in, T(_val_or(t, zero(T))); neutral_wind = neutral_wind)
 end
 
 """
@@ -1666,4 +2186,170 @@ function write_ionosphere_diagnostics(
         end
     end
     return filename
+end
+
+# ------------------------------------------------------------------------------
+# Electrodynamics Diagnostics: Sheet Currents, Joule Heating, Ground ΔB
+# ------------------------------------------------------------------------------
+
+@muladd function _eval_total_E_components(
+        solver::IonosphereSolver{FT}, neutral_wind, t::Real,
+    ) where {FT <: Real}
+    nt, np = solver.n_theta, solver.n_phi
+    inv_r = one(FT) / solver.frame.r_iono
+    sT = _scalar_float_type(FT)
+    eps_sn = FT(max(floatmin(sT), sT(1.0e-8)))
+    e_dyn_th, e_dyn_ph = _compute_dynamo_E_arrays(solver, neutral_wind, t)
+
+    e_th = Matrix{FT}(undef, nt, np)
+    e_ph = Matrix{FT}(undef, nt, np)
+    dth = solver.dphi_dtheta
+    dph = solver.dphi_dphi
+    sin_th = solver.sin_theta
+    @inbounds for j in 1:np, i in 1:nt
+        sn = sin_th[i]
+        et_pot = -dth[i, j] * inv_r
+        ep_pot = sn > eps_sn ? (-dph[i, j] * inv_r / sn) : zero(FT)
+        e_th[i, j] = et_pot + FT(e_dyn_th[i, j])
+        e_ph[i, j] = ep_pot + FT(e_dyn_ph[i, j])
+    end
+    return (e_th, e_ph)
+end
+
+"""
+    compute_horizontal_current(solver::IonosphereSolver; neutral_wind = nothing, t = 0.0) -> (J_theta, J_phi)
+
+Compute the height-integrated horizontal ionospheric sheet current components
+``\\mathbf{J}_h = \\boldsymbol{\\Sigma} \\cdot (-\\nabla_h \\Phi + \\mathbf{u}_n \\times \\mathbf{B}_0)``
+over the spherical `(n_theta, n_phi)` grid.
+"""
+@muladd function compute_horizontal_current(
+        solver::IonosphereSolver{FT}; neutral_wind = nothing, t::Real = zero(FT),
+    ) where {FT <: Real}
+    e_th, e_ph = _eval_total_E_components(solver, neutral_wind, t)
+    nt, np = solver.n_theta, solver.n_phi
+    j_th = Matrix{FT}(undef, nt, np)
+    j_ph = Matrix{FT}(undef, nt, np)
+    stt, stp, spp = solver.sigma_tt, solver.sigma_tp, solver.sigma_pp
+    @inbounds for j in 1:np, i in 1:nt
+        et = e_th[i, j]
+        ep = e_ph[i, j]
+        j_th[i, j] = stt[i, j] * et + stp[i, j] * ep
+        j_ph[i, j] = -stp[i, j] * et + spp[i, j] * ep
+    end
+    return (j_th, j_ph)
+end
+
+"""
+    compute_joule_heating(solver::IonosphereSolver; neutral_wind = nothing, t = 0.0) -> Matrix
+
+Compute the height-integrated local Joule heating rate ``Q_J = \\mathbf{J}_h \\cdot \\mathbf{E}'``
+[W/m² in SI] over the `(n_theta, n_phi)` ionospheric grid (non-negative everywhere).
+"""
+@muladd function compute_joule_heating(
+        solver::IonosphereSolver{FT}; neutral_wind = nothing, t::Real = zero(FT),
+    ) where {FT <: Real}
+    e_th, e_ph = _eval_total_E_components(solver, neutral_wind, t)
+    nt, np = solver.n_theta, solver.n_phi
+    q_j = Matrix{FT}(undef, nt, np)
+    stt, spp = solver.sigma_tt, solver.sigma_pp
+    @inbounds for j in 1:np, i in 1:nt
+        et = e_th[i, j]
+        ep = e_ph[i, j]
+        q_j[i, j] = max(zero(FT), stt[i, j] * et * et + spp[i, j] * ep * ep)
+    end
+    return q_j
+end
+
+"""
+    integrated_joule_heating(solver::IonosphereSolver; neutral_wind = nothing, t = 0.0)
+        -> NamedTuple{(:north, :south, :total)}
+
+Compute hemispheric and total integrated Joule heating power
+``\\int Q_J\\, r_{\\text{iono}}^2 \\sin\\theta\\, d\\theta\\, d\\phi`` over active nodes.
+"""
+@muladd function integrated_joule_heating(
+        solver::IonosphereSolver{FT}; neutral_wind = nothing, t::Real = zero(FT),
+    ) where {FT <: Real}
+    q_j = compute_joule_heating(solver; neutral_wind = neutral_wind, t = t)
+    area_fac = solver.frame.r_iono * solver.frame.r_iono * solver.dtheta * solver.dphi
+    sin_th = solver.sin_theta
+    np = solver.n_phi
+    p_N = zero(FT)
+    p_S = zero(FT)
+    @inbounds for j in 1:np
+        for i in (solver.i_min_N):(solver.i_max_N)
+            p_N += q_j[i, j] * sin_th[i] * area_fac
+        end
+        for i in (solver.i_min_S):(solver.i_max_S)
+            p_S += q_j[i, j] * sin_th[i] * area_fac
+        end
+    end
+    return (north = p_N, south = p_S, total = p_N + p_S)
+end
+
+"""
+    compute_ionosphere_ground_dB(
+        solver::IonosphereSolver,
+        station_xyz;
+        mu0 = 4π * 1.0e-7,
+        neutral_wind = nothing,
+        t = 0.0,
+    ) -> SVector{3}
+
+Compute the ground magnetic perturbation ``\\Delta\\mathbf{B}`` produced by horizontal
+ionospheric sheet currents via Biot–Savart integration over active ionospheric shell cells:
+```math
+\\Delta\\mathbf{B}(\\mathbf{x}_s) = \\frac{\\mu_0}{4\\pi} \\sum_{i, j}
+\\frac{\\mathbf{J}_{h, ij} \\times (\\mathbf{x}_s - \\mathbf{x}_{I, ij})}{|\\mathbf{x}_s - \\mathbf{x}_{I, ij}|^3} dA_{ij}.
+```
+"""
+@muladd function compute_ionosphere_ground_dB(
+        solver::IonosphereSolver{FT},
+        station_xyz::_Vec3Input;
+        mu0::Real = 4π * 1.0e-7,
+        neutral_wind = nothing,
+        t::Real = zero(FT),
+    ) where {FT <: Real}
+    xs = _as_svec3(station_xyz)
+    T = float(promote_type(FT, eltype(xs), typeof(mu0)))
+    xs_t = SVector{3, T}(xs)
+    j_th, j_ph = compute_horizontal_current(solver; neutral_wind = neutral_wind, t = t)
+
+    r_i = T(solver.frame.r_iono)
+    ctr = SVector{3, T}(solver.frame.center)
+    rot_T = transpose(SMatrix{3, 3, T, 9}(solver.frame.rot))
+    area_fac = r_i * r_i * T(solver.dtheta) * T(solver.dphi)
+    pref = T(mu0) / (T(4) * _pi(T))
+    sT = _scalar_float_type(T)
+    eps_d3 = T(max(floatmin(sT), sT(1.0e-18)))
+
+    sin_th = solver.sin_theta
+    cos_th = solver.cos_theta
+    sin_ph = solver.sin_phi
+    cos_ph = solver.cos_phi
+    np = solver.n_phi
+
+    db = zero(SVector{3, T})
+    for row_range in ((solver.i_min_N):(solver.i_max_N), (solver.i_min_S):(solver.i_max_S))
+        @inbounds for i in row_range
+            st, ct = T(sin_th[i]), T(cos_th[i])
+            da = st * area_fac
+            for j in 1:np
+                sp, cp = T(sin_ph[j]), T(cos_ph[j])
+                r_hat_smg = SVector{3, T}(st * cp, st * sp, ct)
+                th_hat_smg = SVector{3, T}(ct * cp, ct * sp, -st)
+                ph_hat_smg = SVector{3, T}(-sp, cp, zero(T))
+                j_smg = T(j_th[i, j]) * th_hat_smg + T(j_ph[i, j]) * ph_hat_smg
+                j_sim = rot_T * j_smg
+                x_i = ctr + r_i * (rot_T * r_hat_smg)
+                dr = xs_t - x_i
+                d2 = dr[1] * dr[1] + dr[2] * dr[2] + dr[3] * dr[3]
+                d2 <= eps_d3 && continue
+                d3 = d2 * sqrt(d2)
+                db += (da / d3) * cross(j_sim, dr)
+            end
+        end
+    end
+    return pref * db
 end

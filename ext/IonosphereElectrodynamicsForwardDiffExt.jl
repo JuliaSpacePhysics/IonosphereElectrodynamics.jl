@@ -103,9 +103,10 @@ function IonosphereElectrodynamics.solve_ionosphere(
         solver::IonosphereSolver{FT},
         jr_in::AbstractMatrix{Dual{Tag, FT, N}};
         t::Real = zero(FT),
+        neutral_wind = nothing,
     ) where {FT <: AbstractFloat, Tag, N}
     is_static = _is_static_conductance(solver.config.conductance) && solver.op_assembled
-    if !(t isa Dual) && is_static
+    if !(t isa Dual) && is_static && !solver.config.conjugate_coupling && neutral_wind === nothing
         nt, np = solver.n_theta, solver.n_phi
         size(jr_in) == (nt, np) || throw(
             DimensionMismatch("jr_outward size $(size(jr_in)) != expected $((nt, np))"),
@@ -169,7 +170,7 @@ function IonosphereElectrodynamics.solve_ionosphere(
         lat_boundary_deg = rad2deg(solver.lat_boundary_rad),
         FT = T,
     )
-    return _solve_ionosphere_stateless(sol_T, jr_in, T(t))
+    return _solve_ionosphere_stateless(sol_T, jr_in, T(t); neutral_wind = neutral_wind)
 end
 
 end # module IonosphereElectrodynamicsForwardDiffExt
