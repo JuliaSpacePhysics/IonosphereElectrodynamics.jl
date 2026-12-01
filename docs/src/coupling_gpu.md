@@ -123,7 +123,7 @@ end
 
 ## Analytic R1 + R2 Polar Benchmark
 
-The standalone script [`examples/fleks_analytic_polar.jl`](https://github.com/henry2004y/IonosphereElectrodynamics.jl/blob/main/examples/fleks_analytic_polar.jl)
+The standalone script [`examples/fleks_analytic_polar.jl`](https://github.com/JuliaSpacePhysics/IonosphereElectrodynamics.jl/blob/main/examples/fleks_analytic_polar.jl)
 reproduces the FLEKS analytic Region 1 + Region 2 Birkeland current benchmark on a
 `91 × 180` spherical grid (`lat_boundary_deg = 20°`) with Moen–Brekke solar EUV
 ($F_{10.7} = 150$, sun along `+x`) and `:tanh_sqrt` auroral precipitation conductance,
@@ -141,7 +141,7 @@ julia --project=/path/to/env-with-CairoMakie examples/fleks_analytic_polar.jl
 
 ## Performance Benchmarks
 
-The [`benchmark/benchmarks.jl`](https://github.com/henry2004y/IonosphereElectrodynamics.jl/blob/main/benchmark/benchmarks.jl)
+The [`benchmark/benchmarks.jl`](https://github.com/JuliaSpacePhysics/IonosphereElectrodynamics.jl/blob/main/benchmark/benchmarks.jl)
 suite tracks conductance evaluation, dipole mapping, 3D field/velocity queries, and warm/cold
 2D ILU(0)-BiCGSTAB solves using `BenchmarkTools.jl` and `AirspeedVelocity.jl`:
 
