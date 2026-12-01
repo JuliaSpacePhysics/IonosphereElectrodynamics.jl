@@ -1,9 +1,9 @@
 # IonosphereElectrodynamics.jl
 
-[![Stable](https://img.shields.io/badge/docs-stable-blue.svg)](https://henry2004y.github.io/IonosphereElectrodynamics.jl/stable)
-[![Dev](https://img.shields.io/badge/docs-dev-blue.svg)](https://henry2004y.github.io/IonosphereElectrodynamics.jl/dev)
-[![CI](https://github.com/henry2004y/IonosphereElectrodynamics.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/henry2004y/IonosphereElectrodynamics.jl/actions/workflows/CI.yml?query=branch%3Amain)
-[![Coverage](https://codecov.io/gh/henry2004y/IonosphereElectrodynamics.jl/branch/main/graph/badge.svg)](https://codecov.io/gh/henry2004y/IonosphereElectrodynamics.jl)
+[![Stable](https://img.shields.io/badge/docs-stable-blue.svg)](https://juliaspacephysics.github.io/IonosphereElectrodynamics.jl/stable)
+[![Dev](https://img.shields.io/badge/docs-dev-blue.svg)](https://juliaspacephysics.github.io/IonosphereElectrodynamics.jl/dev)
+[![CI](https://github.com/JuliaSpacePhysics/IonosphereElectrodynamics.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/JuliaSpacePhysics/IonosphereElectrodynamics.jl/actions/workflows/CI.yml?query=branch%3Amain)
+[![Coverage](https://codecov.io/gh/JuliaSpacePhysics/IonosphereElectrodynamics.jl/branch/main/graph/badge.svg)](https://codecov.io/gh/JuliaSpacePhysics/IonosphereElectrodynamics.jl)
 [![Aqua QA](https://raw.githubusercontent.com/JuliaTesting/Aqua.jl/master/badge.svg)](https://github.com/JuliaTesting/Aqua.jl)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
@@ -101,7 +101,7 @@ julia --project=docs examples/fleks_analytic_polar.jl
 
 ## Documentation
 
-See the [stable](https://henry2004y.github.io/IonosphereElectrodynamics.jl/stable) or [dev](https://henry2004y.github.io/IonosphereElectrodynamics.jl/dev) documentation for coordinate and sign conventions, mathematical formulation, two-way coupling and GPU/`Float32` usage, and the full API reference.
+See the [stable](https://juliaspacephysics.github.io/IonosphereElectrodynamics.jl/stable) or [dev](https://juliaspacephysics.github.io/IonosphereElectrodynamics.jl/dev) documentation for coordinate and sign conventions, mathematical formulation, two-way coupling and GPU/`Float32` usage, and the full API reference.
 
 ## Testing & Benchmarking
 

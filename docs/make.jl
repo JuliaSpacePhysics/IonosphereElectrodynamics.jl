@@ -18,10 +18,10 @@ DocMeta.setdocmeta!(
 makedocs(;
     modules = [IonosphereElectrodynamics],
     authors = "Hongyang Zhou <hyzhou@umich.edu> and contributors",
-    repo = Remotes.GitHub("henry2004y", "IonosphereElectrodynamics.jl"),
+    repo = Remotes.GitHub("JuliaSpacePhysics", "IonosphereElectrodynamics.jl"),
     sitename = "IonosphereElectrodynamics.jl",
     format = DocumenterVitepress.MarkdownVitepress(;
-        repo = "github.com/henry2004y/IonosphereElectrodynamics.jl",
+        repo = "github.com/JuliaSpacePhysics/IonosphereElectrodynamics.jl",
         devbranch = "main",
         devurl = "dev",
         build_vitepress = get(ENV, "BUILD_VITEPRESS", "true") == "true",
@@ -40,7 +40,7 @@ makedocs(;
 )
 
 DocumenterVitepress.deploydocs(;
-    repo = "github.com/henry2004y/IonosphereElectrodynamics.jl",
+    repo = "github.com/JuliaSpacePhysics/IonosphereElectrodynamics.jl",
     target = joinpath(@__DIR__, "build"),
     branch = "gh-pages",
     devbranch = "main",
