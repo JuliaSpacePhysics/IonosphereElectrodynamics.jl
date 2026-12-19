@@ -10,4 +10,4 @@ IonosphereElectrodynamics = {path = ".."}
 BenchmarkTools = "1"
 IonosphereElectrodynamics = "0.1"
 StaticArrays = "1"
-julia = "1.11"
+julia = "1.13"

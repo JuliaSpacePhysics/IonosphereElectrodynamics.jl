@@ -9,13 +9,13 @@ See [README.md](./README.md) for the package overview, [docs/src/api.md](./docs/
 - Respect manual user edits to code you wrote; explain concerns and ask before reintroducing modified or deleted code.
 
 # Dependencies and environments
-- Never edit `Manifest.toml` manually. Manage dependencies with `Pkg.add` and `Pkg.rm`; edit [`Project.toml`](./Project.toml) directly only for `[compat]` (keeping `Aqua.test_all` checks passing; minimum supported Julia version is `1.11`).
+- Never edit `Manifest.toml` manually. Manage dependencies with `Pkg.add` and `Pkg.rm`; edit [`Project.toml`](./Project.toml) directly only for `[compat]` (keeping `Aqua.test_all` checks passing; minimum supported Julia version is `1.10`).
 - Tests run via root `[targets]` in [`Project.toml`](./Project.toml); [`docs/Project.toml`](./docs/Project.toml) and [`benchmark/Project.toml`](./benchmark/Project.toml) wire the root package via `[sources]`.
 
 # Testing, docs, and benchmarks
 - Full test suite (`Aqua.jl`, `ExplicitImports.jl`, docstring coverage, MMS convergence, FLEKS R1+R2 benchmark, `Float32`, `@inferred`, and `0 B` allocation checks):
   `julia --project=. -e 'using Pkg; Pkg.test()'`
-- Wrap warmup + `@allocated` checks in helper functions (as in [`test/runtests.jl`](./test/runtests.jl)) to avoid top-level/`@testset` boxing on Julia 1.11.
+- Wrap warmup + `@allocated` checks in helper functions (as in [`test/runtests.jl`](./test/runtests.jl)) to avoid top-level/`@testset` boxing.
 - Build docs locally (also runs [`examples/fleks_analytic_polar.jl`](./examples/fleks_analytic_polar.jl) and all `@example` blocks):
   `julia --project=docs -e 'using Pkg; Pkg.instantiate()'` then `julia --project=docs docs/make.jl` (set `BUILD_VITEPRESS=false` to skip the VitePress/Node step when only checking Documenter/`@example` execution).
 - Run benchmarks: `julia --project=benchmark -e 'using Pkg; Pkg.instantiate(); using BenchmarkTools; include("benchmark/benchmarks.jl"); show(stdout, MIME("text/plain"), run(SUITE))'` (or a subgroup like `SUITE["solver"]`), or compare revisions with `benchpkg IonosphereElectrodynamics --rev=main,dirty` (`AirspeedVelocity.jl`).

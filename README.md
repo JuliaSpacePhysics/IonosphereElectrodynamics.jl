@@ -26,7 +26,7 @@ using a 5-point spherical finite-difference stencil and pre-allocated wavefront 
 
 ## Installation
 
-`IonosphereElectrodynamics.jl` requires Julia 1.11 or later. Install from the Julia REPL:
+`IonosphereElectrodynamics.jl` requires Julia 1.10 or later. Install from the Julia REPL:
 
 ```julia
 using Pkg
