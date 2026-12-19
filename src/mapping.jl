@@ -42,26 +42,6 @@ IonosphereFieldView{FT, Mat}(
     lat_boundary_rad, omega_corot, dphi_dtheta, dphi_dphi, pole_grad_N, pole_grad_S,
 )
 
-function Adapt.adapt_structure(to, v::IonosphereFieldView{FT}) where {FT}
-    dth_dev = Adapt.adapt(to, v.dphi_dtheta)
-    dph_dev = Adapt.adapt(to, v.dphi_dphi)
-    return IonosphereFieldView{FT, typeof(dth_dev)}(
-        v.frame,
-        v.n_theta,
-        v.n_phi,
-        v.dtheta,
-        v.dphi,
-        v.inv_dtheta,
-        v.inv_dphi,
-        v.lat_boundary_rad,
-        v.omega_corot,
-        dth_dev,
-        dph_dev,
-        v.pole_grad_N,
-        v.pole_grad_S,
-    )
-end
-
 """
     ionosphere_field_view(solver::IonosphereSolver) -> IonosphereFieldView
     ionosphere_field_view(solver::IonosphereSolver, phi_pot::AbstractMatrix{<:Real}) -> IonosphereFieldView
