@@ -63,6 +63,15 @@ function _fd_jac(f, x::AbstractVector{Float64}; h::Float64 = 1.0e-6)
     return J
 end
 
+struct _AdaptedTestMatrix{T} <: AbstractMatrix{T}
+    data::Matrix{T}
+end
+Base.size(a::_AdaptedTestMatrix) = size(a.data)
+Base.getindex(a::_AdaptedTestMatrix, i::Int, j::Int) = a.data[i, j]
+
+struct _ToAdaptedTestMatrix end
+Adapt.adapt_storage(::_ToAdaptedTestMatrix, a::AbstractMatrix) = _AdaptedTestMatrix(Array(a))
+
 @testset "IonosphereElectrodynamics.jl" begin
     @testset "Package Hygiene, Aqua.jl & API Docstrings" begin
         Aqua.test_all(
@@ -75,6 +84,7 @@ end
         @test check_no_implicit_imports(IonosphereElectrodynamics; skip = (Base, Core)) === nothing
         @test check_no_stale_explicit_imports(IonosphereElectrodynamics) === nothing
         for ext_sym in (
+                :IonosphereElectrodynamicsAdaptExt,
                 :IonosphereElectrodynamicsForwardDiffExt,
                 :IonosphereElectrodynamicsChainRulesCoreExt,
             )
@@ -685,8 +695,18 @@ end
         sol_adp = IonosphereSolver(cfg_adp; r_iono = 1.0f0, dipole_moment = (0.0f0, 0.0f0, -5.0f0))
         jr_adp = [1.0f-6 * sin(sol_adp.theta[i]) * sin(sol_adp.phi[j]) for i in 1:sol_adp.n_theta, j in 1:sol_adp.n_phi]
         @test solve_ionosphere!(sol_adp, jr_adp)
-        vf_adp = Adapt.adapt(Array, ionosphere_field_view(sol_adp))
+        vf_orig = ionosphere_field_view(sol_adp)
+        vf_wrapped = Adapt.adapt(_ToAdaptedTestMatrix(), vf_orig)
+        @test vf_wrapped isa IonosphereFieldView{Float32, _AdaptedTestMatrix{Float32}}
+        @test vf_wrapped.dphi_dtheta isa _AdaptedTestMatrix{Float32}
+        @test vf_wrapped.dphi_dphi isa _AdaptedTestMatrix{Float32}
+        @test vf_wrapped.dphi_dtheta.data == vf_orig.dphi_dtheta
+        @test vf_wrapped.dphi_dphi.data == vf_orig.dphi_dphi
+        @test isbits(vf_wrapped.frame)
+        vf_adp = Adapt.adapt(Array, vf_wrapped)
         @test vf_adp isa IonosphereFieldView{Float32, Matrix{Float32}}
+        @test vf_adp.dphi_dtheta == vf_orig.dphi_dtheta
+        @test vf_adp.dphi_dphi == vf_orig.dphi_dphi
         @test isbits(vf_adp.frame)
 
         # BigFloat end-to-end high-precision test

@@ -9,7 +9,6 @@ on both hemispheres in dipole SMG coordinates and maps potentials, electric fiel
 """
 module IonosphereElectrodynamics
 
-using Adapt: Adapt
 using LinearAlgebra: cross, dot, norm
 using MuladdMacro: @muladd
 using PrecompileTools: @compile_workload, @setup_workload
